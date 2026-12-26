@@ -31,6 +31,7 @@ static const wchar_t* MUTEX_NAME = L"Local\\DiskCleaner_SingleInstance";
 
 static const UINT WM_WORKER_DONE = WM_APP + 1;
 static const UINT WM_LOG_REFRESH = WM_APP + 2;
+static const UINT WM_CLEAN_DONE  = WM_APP + 3;
 static const UINT IDC_LIST       = 2001;
 static const UINT IDC_SCAN       = 2002;
 static const UINT IDC_CLEAN      = 2003;
@@ -400,6 +401,8 @@ static int RunElevatedCleanList() {
     wchar_t msg[256];
     swprintf(msg, 256, L"提权清理完成：成功 %d 项、失败 %d 项（占用中），释放 %ls", ok, fail, szStr);
     AppendLog(msg);
+    HWND parent = FindWindowW(L"DiskCleanerClass", nullptr);
+    if (parent) PostMessageW(parent, WM_CLEAN_DONE, 0, 0);
     return 0;
 }
 
@@ -714,26 +717,7 @@ static DWORD WINAPI WorkerThread(LPVOID param) {
         break;
     case WORK_CLEAN:
         req->freed = 0; req->okCount = 0; req->failCount = 0;
-        if (!req->paths.empty() && req->needAdmin) {
-            if (WritePendingList(req->paths)) {
-                DeleteFileW(ResultPath().c_str());
-                wchar_t exe[MAX_PATH] = {}; GetModuleFileNameW(nullptr, exe, MAX_PATH);
-                HINSTANCE h = ShellExecuteW(nullptr, L"runas", exe, L"/cleanlist", nullptr, SW_HIDE);
-                if (reinterpret_cast<INT_PTR>(h) > 32) {
-                    AppendLog(L"已请求管理员权限执行清理…");
-                    for (int i = 0; i < 120; ++i) {
-                        if (ReadCleanResult(req->freed, req->okCount, req->failCount)) break;
-                        Sleep(250);
-                    }
-                    DeleteFileW(ResultPath().c_str());
-                } else {
-                    DeleteFileW(PendingPath().c_str());
-                    AppendLog(L"提权被取消，清理已中止");
-                }
-            } else {
-                AppendLog(L"无法写入待删清单");
-            }
-        } else if (!req->paths.empty()) {
+        if (!req->paths.empty()) {
             EnablePrivilege(SE_BACKUP_NAME);
             EnablePrivilege(SE_RESTORE_NAME);
             for (const auto& p : req->paths) {
@@ -842,6 +826,31 @@ static void DoCleanSelected() {
              L"请确认没有需要保留的数据（浏览器缓存清理后首次打开会变慢）。\n确定继续吗？",
              req->paths.size(), estStr);
     if (MessageBoxW(g_hWnd, confirm, APP_NAME, MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) {
+        delete req;
+        return;
+    }
+    if (req->needAdmin) {
+        // UAC 提权必须在 UI 线程发起；子实例完成后通过 WM_CLEAN_DONE 回传结果，不轮询等待
+        if (WritePendingList(req->paths)) {
+            DeleteFileW(ResultPath().c_str());
+            wchar_t exe[MAX_PATH] = {}; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+            HINSTANCE h = ShellExecuteW(nullptr, L"runas", exe, L"/cleanlist", nullptr, SW_HIDE);
+            if (reinterpret_cast<INT_PTR>(h) > 32)
+                AppendLog(L"已请求管理员权限执行清理，等待子实例完成…");
+            else {
+                DeleteFileW(PendingPath().c_str());
+                AppendLog(L"提权被取消，清理已中止");
+            }
+        } else {
+            AppendLog(L"无法写入待删清单");
+        }
+        for (int id : req->recycleIds) {
+            if (id == 11) {
+                DWORD flags = SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND;
+                AppendLog(SUCCEEDED(SHEmptyRecycleBinW(g_hWnd, nullptr, flags))
+                          ? L"回收站已清空" : L"清空回收站失败");
+            }
+        }
         delete req;
         return;
     }
@@ -1017,6 +1026,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_LOG_REFRESH:
         RefreshLogView();
         return 0;
+    case WM_CLEAN_DONE: {
+        ULONGLONG freed = 0; int ok = 0, fail = 0;
+        if (ReadCleanResult(freed, ok, fail)) {
+            g_lastFreed = freed;
+            DeleteFileW(ResultPath().c_str());
+            wchar_t fStr[32]; FormatSize(freed, fStr, 32);
+            wchar_t msg[192];
+            swprintf(msg, 192, L"提权清理结果：已释放 %ls（成功 %d，跳过占用 %d）", fStr, ok, fail);
+            AppendLog(msg);
+        }
+        StartScan();
+        return 0;
+    }
     case WM_CLOSE:
         if (g_worker) {
             MessageBoxW(hwnd, L"后台任务仍在执行，请等待完成后再关闭窗口。", APP_NAME, MB_ICONINFORMATION);

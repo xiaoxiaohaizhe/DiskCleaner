@@ -68,7 +68,7 @@
 
 - **标准组件清理**：`Dism.exe /Online /Cleanup-Image /StartComponentCleanup`，清理 WinSxS 中被取代的组件版本（参照 Dism++ 空间回收的底层机制，不直接删除 WinSxS 文件）。
 - **深度组件清理**：额外加 `/ResetBase`，释放更多空间但**不可逆**，此后无法卸载已安装更新。
-- 系统级清理通过 `ShellExecuteW("runas", ...)` 按需提权，子实例在单实例互斥体之前分发 `/cleanlist`（按待删清单删除并回写结果）或 `/dism <0|1>` 命令，主实例轮询结果文件并刷新日志。
+- 系统级清理在 **UI 线程**发起 `ShellExecuteW("runas", ...)`（避免在工作线程弹 UAC 触发 `AppHangB1`），子实例在单实例互斥体之前分发 `/cleanlist`（按待删清单删除并回写结果）或 `/dism <0|1>`；`/cleanlist` 完成后通过 `WM_CLEAN_DONE` 主动通知父窗口读取结果并重新扫描，父进程不轮询等待。
 
 ## 5. 大文件与重复文件分析
 
