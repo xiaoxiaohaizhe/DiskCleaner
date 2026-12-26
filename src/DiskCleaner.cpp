@@ -29,7 +29,8 @@
 static const wchar_t* APP_NAME   = L"DiskCleaner";
 static const wchar_t* MUTEX_NAME = L"Local\\DiskCleaner_SingleInstance";
 
-static const UINT WM_TRAY = WM_APP + 1;
+static const UINT WM_WORKER_DONE = WM_APP + 1;
+static const UINT WM_LOG_REFRESH = WM_APP + 2;
 static const UINT IDC_LIST       = 2001;
 static const UINT IDC_SCAN       = 2002;
 static const UINT IDC_CLEAN      = 2003;
@@ -139,6 +140,20 @@ static std::vector<BigFile>    g_bigFiles;
 static ULONGLONG        g_lastFreed = 0;
 static std::wstring     g_scanDir;
 
+// 后台工作线程：所有耗时扫描/分析/清理/提权等待都在工作线程执行，UI 线程只处理消息
+enum WorkKind { WORK_SCAN, WORK_ANALYZE, WORK_CLEAN, WORK_DISM };
+struct WorkRequest {
+    WorkKind kind = WORK_SCAN;
+    std::vector<std::wstring> paths;
+    std::vector<int> recycleIds;
+    std::wstring analyzeDir;
+    bool needAdmin = false;
+    bool resetBase = false;
+    ULONGLONG freed = 0;
+    int okCount = 0, failCount = 0;
+};
+static HANDLE g_worker = nullptr;
+
 static std::wstring AppDataDir() {
     wchar_t buf[MAX_PATH] = {};
     DWORD n = GetEnvironmentVariableW(L"APPDATA", buf, MAX_PATH);
@@ -152,8 +167,6 @@ static std::wstring PendingPath() { return AppDataDir() + L"\\pending.txt"; }
 static std::wstring ResultPath()  { return AppDataDir() + L"\\last_clean.txt"; }
 static std::wstring ConfigPath()  { return AppDataDir() + L"\\config.ini"; }
 
-static void AppendLogView(const std::wstring& text);
-
 static void AppendLog(const std::wstring& msg) {
     SYSTEMTIME st; GetLocalTime(&st);
     wchar_t ts[64];
@@ -166,7 +179,7 @@ static void AppendLog(const std::wstring& msg) {
     DWORD written = 0;
     WriteFile(h, line.c_str(), static_cast<DWORD>(line.size() * sizeof(wchar_t)), &written, nullptr);
     CloseHandle(h);
-    AppendLogView(line);
+    if (g_hWnd) PostMessageW(g_hWnd, WM_LOG_REFRESH, 0, 0);
 }
 
 static void FormatSize(ULONGLONG bytes, wchar_t* out, size_t cap) {
@@ -537,13 +550,30 @@ static LPARAM GetItemParam(HWND lv, int i) {
     return ListView_GetItem(lv, &item) ? item.lParam : -1;
 }
 
-static void AppendLogView(const std::wstring& text) {
+// 仅由 UI 线程调用：读取日志文件末尾更新显示，避免跨线程操作控件
+static void RefreshLogView() {
     if (!g_hWnd) return;
     HWND log = GetDlgItem(g_hWnd, IDC_LOG);
     if (!log) return;
-    int len = GetWindowTextLengthW(log);
-    SendMessageW(log, EM_SETSEL, len, len);
-    SendMessageW(log, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(text.c_str()));
+    HANDLE h = CreateFileW(LogPath().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER size = {};
+    if (!GetFileSizeEx(h, &size) || size.QuadPart <= 0) { CloseHandle(h); return; }
+    const ULONGLONG MAX_SHOW = 16 * 1024;   // 字节
+    ULONGLONG offset = (size.QuadPart > static_cast<LONGLONG>(MAX_SHOW))
+                     ? static_cast<ULONGLONG>(size.QuadPart) - MAX_SHOW : 0;
+    LARGE_INTEGER off = {}; off.QuadPart = static_cast<LONGLONG>(offset);
+    SetFilePointerEx(h, off, nullptr, FILE_BEGIN);
+    DWORD len = static_cast<DWORD>(size.QuadPart - static_cast<LONGLONG>(offset));
+    std::vector<wchar_t> data(len / sizeof(wchar_t) + 1, 0);
+    DWORD got = 0;
+    ReadFile(h, data.data(), len, &got, nullptr);
+    CloseHandle(h);
+    SetWindowTextW(log, std::wstring(data.data(), got / sizeof(wchar_t)).c_str());
+    int n = GetWindowTextLengthW(log);
+    SendMessageW(log, EM_SETSEL, n, n);
+    SendMessageW(log, EM_SCROLLCARET, 0, 0);
 }
 
 static void InitListView() {
@@ -642,7 +672,8 @@ static void UpdateSummary() {
     SetText(IDC_SUMMARY, summary);
 }
 
-static void DoScan() {
+// 工作线程中执行的扫描，不触碰任何 UI 控件
+static void DoScanInternal() {
     g_results.clear();
     AppendLog(L"开始扫描…");
     for (int i = 0; i < g_ruleCount; ++i) {
@@ -665,21 +696,114 @@ static void DoScan() {
     wchar_t msg[128];
     swprintf(msg, 128, L"扫描完成：共发现 %ls 可清理数据", t);
     AppendLog(msg);
-
-    g_mode = 0;
-    PopulateRuleList();
-    SetText(IDC_MODE, L"当前视图：垃圾扫描（勾选后点「清理选中」）");
-    ShowWindow(GetDlgItem(g_hWnd, IDC_PATH), SW_HIDE);
-    ShowWindow(GetDlgItem(g_hWnd, IDC_BACK), SW_HIDE);
-    UpdateSummary();
 }
 
+static void SetButtonsEnabled(BOOL enabled) {
+    const UINT ids[] = { IDC_SCAN, IDC_CLEAN, IDC_DISM, IDC_ANALYZE, IDC_SELF_SAFE, IDC_ELEVATE };
+    for (UINT id : ids) EnableWindow(GetDlgItem(g_hWnd, id), enabled);
+}
+
+static DWORD WINAPI WorkerThread(LPVOID param) {
+    WorkRequest* req = static_cast<WorkRequest*>(param);
+    switch (req->kind) {
+    case WORK_SCAN:
+        DoScanInternal();
+        break;
+    case WORK_ANALYZE:
+        AnalyzeFiles(req->analyzeDir);
+        break;
+    case WORK_CLEAN:
+        req->freed = 0; req->okCount = 0; req->failCount = 0;
+        if (!req->paths.empty() && req->needAdmin) {
+            if (WritePendingList(req->paths)) {
+                DeleteFileW(ResultPath().c_str());
+                wchar_t exe[MAX_PATH] = {}; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+                HINSTANCE h = ShellExecuteW(nullptr, L"runas", exe, L"/cleanlist", nullptr, SW_HIDE);
+                if (reinterpret_cast<INT_PTR>(h) > 32) {
+                    AppendLog(L"已请求管理员权限执行清理…");
+                    for (int i = 0; i < 120; ++i) {
+                        if (ReadCleanResult(req->freed, req->okCount, req->failCount)) break;
+                        Sleep(250);
+                    }
+                    DeleteFileW(ResultPath().c_str());
+                } else {
+                    DeleteFileW(PendingPath().c_str());
+                    AppendLog(L"提权被取消，清理已中止");
+                }
+            } else {
+                AppendLog(L"无法写入待删清单");
+            }
+        } else if (!req->paths.empty()) {
+            EnablePrivilege(SE_BACKUP_NAME);
+            EnablePrivilege(SE_RESTORE_NAME);
+            for (const auto& p : req->paths) {
+                WIN32_FIND_DATAW fd;
+                HANDLE h = FindFirstFileW(p.c_str(), &fd);
+                ULONGLONG sz = 0;
+                if (h != INVALID_HANDLE_VALUE) { sz = FileSizeOf(fd); FindClose(h); }
+                if (DeleteFilePath(p)) { req->freed += sz; req->okCount++; }
+                else req->failCount++;
+            }
+            wchar_t msg[192];
+            swprintf(msg, 192, L"清理完成：成功 %d 项、失败 %d 项（占用中）",
+                     req->okCount, req->failCount);
+            AppendLog(msg);
+        }
+        for (int id : req->recycleIds) {
+            if (id == 11) {
+                SHQUERYRBINFO info = {}; info.cbSize = sizeof(info);
+                if (SUCCEEDED(SHQueryRecycleBinW(nullptr, &info)))
+                    req->freed += static_cast<ULONGLONG>(info.i64Size);
+                DWORD flags = SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND;
+                AppendLog(SUCCEEDED(SHEmptyRecycleBinW(g_hWnd, nullptr, flags))
+                          ? L"回收站已清空" : L"清空回收站失败");
+            }
+        }
+        {
+            wchar_t fStr[32]; FormatSize(req->freed, fStr, 32);
+            wchar_t done[192];
+            swprintf(done, 192, L"已释放 %ls（成功 %d，跳过占用 %d）",
+                     fStr, req->okCount, req->failCount);
+            AppendLog(done);
+        }
+        break;
+    case WORK_DISM:
+        RunDism(req->resetBase);
+        break;
+    }
+    if (g_hWnd) PostMessageW(g_hWnd, WM_WORKER_DONE, 0, reinterpret_cast<LPARAM>(req));
+    else delete req;
+    return 0;
+}
+
+static void StartWork(WorkRequest* req) {
+    if (g_worker) {
+        MessageBoxW(g_hWnd, L"已有任务正在执行，请稍候。", APP_NAME, MB_ICONINFORMATION);
+        delete req;
+        return;
+    }
+    SetText(IDC_SUMMARY, L"正在后台执行任务，窗口可正常响应…");
+    SetButtonsEnabled(FALSE);
+    g_worker = CreateThread(nullptr, 0, WorkerThread, req, 0, nullptr);
+    if (!g_worker) {
+        SetButtonsEnabled(TRUE);
+        AppendLog(L"无法创建后台工作线程");
+        delete req;
+    }
+}
+
+static void StartScan() {
+    WorkRequest* req = new WorkRequest();
+    req->kind = WORK_SCAN;
+    StartWork(req);
+}
+
+// UI 线程只负责收集勾选与二次确认，实际删除交给工作线程
 static void DoCleanSelected() {
     HWND lv = GetDlgItem(g_hWnd, IDC_LIST);
     int n = ListView_GetItemCount(lv);
-    std::vector<std::wstring> paths;
-    std::vector<int> selectedRuleIds;
-    bool needAdmin = false;
+    WorkRequest* req = new WorkRequest();
+    req->kind = WORK_CLEAN;
     ULONGLONG est = 0;
 
     for (int i = 0; i < n; ++i) {
@@ -692,22 +816,23 @@ static void DoCleanSelected() {
             for (int k = 0; k < g_ruleCount; ++k)
                 if (g_rules[k].id == r.id) { spec = &g_rules[k]; break; }
             if (!spec) continue;
-            if (spec->needAdmin && !g_elevated) needAdmin = true;
+            if (spec->needAdmin && !g_elevated) req->needAdmin = true;
             if (r.id == 11) {
-                selectedRuleIds.push_back(11);
+                req->recycleIds.push_back(11);
                 est += r.bytes;
             } else {
-                paths.insert(paths.end(), r.paths.begin(), r.paths.end());
+                req->paths.insert(req->paths.end(), r.paths.begin(), r.paths.end());
                 est += r.bytes;
             }
         } else {
             if (idx < 0 || idx >= static_cast<int>(g_bigFiles.size())) continue;
-            paths.push_back(g_bigFiles[idx].path);
+            req->paths.push_back(g_bigFiles[idx].path);
             est += g_bigFiles[idx].size;
         }
     }
-    if (paths.empty() && selectedRuleIds.empty()) {
+    if (req->paths.empty() && req->recycleIds.empty()) {
         MessageBoxW(g_hWnd, L"请先勾选要清理的项目。", APP_NAME, MB_ICONINFORMATION);
+        delete req;
         return;
     }
     wchar_t estStr[32]; FormatSize(est, estStr, 32);
@@ -715,68 +840,12 @@ static void DoCleanSelected() {
     swprintf(confirm, 256,
              L"即将删除所选 %zu 个文件，预计释放 %ls。\n\n"
              L"请确认没有需要保留的数据（浏览器缓存清理后首次打开会变慢）。\n确定继续吗？",
-             paths.size(), estStr);
-    if (MessageBoxW(g_hWnd, confirm, APP_NAME, MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+             req->paths.size(), estStr);
+    if (MessageBoxW(g_hWnd, confirm, APP_NAME, MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) {
+        delete req;
         return;
-
-    ULONGLONG freed = 0;
-    int ok = 0, fail = 0;
-
-    if (!paths.empty() && needAdmin) {
-        // 写入待删清单并按需 UAC 提权执行
-        if (!WritePendingList(paths)) {
-            MessageBoxW(g_hWnd, L"无法写入待删清单。", APP_NAME, MB_ICONERROR);
-            return;
-        }
-        DeleteFileW(ResultPath().c_str());
-        wchar_t exe[MAX_PATH] = {}; GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        HINSTANCE h = ShellExecuteW(nullptr, L"runas", exe, L"/cleanlist", nullptr, SW_HIDE);
-        if (reinterpret_cast<INT_PTR>(h) <= 32) {
-            DeleteFileW(PendingPath().c_str());
-            AppendLog(L"提权被取消，清理已中止");
-            return;
-        }
-        AppendLog(L"已请求管理员权限执行清理…");
-        for (int i = 0; i < 60; ++i) {
-            if (ReadCleanResult(freed, ok, fail)) break;
-            Sleep(250);
-        }
-        DeleteFileW(ResultPath().c_str());
-    } else {
-        EnablePrivilege(SE_BACKUP_NAME);
-        EnablePrivilege(SE_RESTORE_NAME);
-        for (const auto& p : paths) {
-            WIN32_FIND_DATAW fd;
-            HANDLE h = FindFirstFileW(p.c_str(), &fd);
-            ULONGLONG sz = 0;
-            if (h != INVALID_HANDLE_VALUE) { sz = FileSizeOf(fd); FindClose(h); }
-            if (DeleteFilePath(p)) { freed += sz; ok++; }
-            else fail++;
-        }
-        wchar_t msg[192];
-        swprintf(msg, 192, L"清理完成：成功 %d 项、失败 %d 项（占用中）", ok, fail);
-        AppendLog(msg);
     }
-
-    for (int id : selectedRuleIds) {
-        if (id == 11) {
-            SHQUERYRBINFO info = {}; info.cbSize = sizeof(info);
-            if (SUCCEEDED(SHQueryRecycleBinW(nullptr, &info)))
-                freed += static_cast<ULONGLONG>(info.i64Size);
-            DWORD flags = SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND;
-            HRESULT hr = SHEmptyRecycleBinW(g_hWnd, nullptr, flags);
-            if (SUCCEEDED(hr)) AppendLog(L"回收站已清空");
-            else AppendLog(L"清空回收站失败");
-        }
-    }
-    g_lastFreed = freed;
-    wchar_t fStr[32]; FormatSize(freed, fStr, 32);
-    wchar_t done[192];
-    swprintf(done, 192, L"已释放 %ls（成功 %d，跳过占用 %d）", fStr, ok, fail);
-    AppendLog(done);
-    ShowWindow(GetDlgItem(g_hWnd, IDC_PATH), SW_HIDE);
-    ShowWindow(GetDlgItem(g_hWnd, IDC_BACK), SW_HIDE);
-    DoScan();
+    StartWork(req);
 }
 
 static void TriggerDism(bool resetBase) {
@@ -788,7 +857,10 @@ static void TriggerDism(bool resetBase) {
     if (MessageBoxW(g_hWnd, msg, APP_NAME, MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
         return;
     if (g_elevated) {
-        RunDism(resetBase);
+        WorkRequest* req = new WorkRequest();
+        req->kind = WORK_DISM;
+        req->resetBase = resetBase;
+        StartWork(req);
         return;
     }
     wchar_t exe[MAX_PATH] = {}; GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -817,9 +889,10 @@ static void SetModeAnalyze() {
     GetWindowTextW(GetDlgItem(g_hWnd, IDC_PATH), buf, MAX_PATH);
     std::wstring dir = ExpandEnvStr(buf);
     AppendLog(L"开始分析目录：" + dir);
-    AnalyzeFiles(dir);
-    PopulateBigFileList();
-    UpdateSummary();
+    WorkRequest* req = new WorkRequest();
+    req->kind = WORK_ANALYZE;
+    req->analyzeDir = dir;
+    StartWork(req);
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -879,7 +952,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
     case WM_COMMAND: {
         WORD id = LOWORD(wParam);
-        if (id == IDC_SCAN) DoScan();
+        if (id == IDC_SCAN) StartScan();
         else if (id == IDC_CLEAN) DoCleanSelected();
         else if (id == IDC_DISM) ShowDismMenu();
         else if (id == IDC_ANALYZE) SetModeAnalyze();
@@ -920,7 +993,35 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         return 0;
     }
+    case WM_WORKER_DONE: {
+        WorkRequest* req = reinterpret_cast<WorkRequest*>(lParam);
+        if (g_worker) { CloseHandle(g_worker); g_worker = nullptr; }
+        SetButtonsEnabled(TRUE);
+        if (req->kind == WORK_SCAN) {
+            g_mode = 0;
+            PopulateRuleList();
+            SetText(IDC_MODE, L"当前视图：垃圾扫描（勾选后点「清理选中」）");
+            ShowWindow(GetDlgItem(g_hWnd, IDC_PATH), SW_HIDE);
+            ShowWindow(GetDlgItem(g_hWnd, IDC_BACK), SW_HIDE);
+            UpdateSummary();
+        } else if (req->kind == WORK_ANALYZE) {
+            PopulateBigFileList();
+            UpdateSummary();
+        } else if (req->kind == WORK_CLEAN) {
+            g_lastFreed = req->freed;
+            StartScan();   // 清理完成后自动重新扫描
+        }
+        delete req;
+        return 0;
+    }
+    case WM_LOG_REFRESH:
+        RefreshLogView();
+        return 0;
     case WM_CLOSE:
+        if (g_worker) {
+            MessageBoxW(hwnd, L"后台任务仍在执行，请等待完成后再关闭窗口。", APP_NAME, MB_ICONINFORMATION);
+            return 0;
+        }
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
@@ -987,7 +1088,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     ShowWindow(g_hWnd, SW_SHOW);
     AppendLog(g_elevated ? L"DiskCleaner 启动（管理员权限）" : L"DiskCleaner 启动（普通权限）");
-    DoScan();
+    StartScan();
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
