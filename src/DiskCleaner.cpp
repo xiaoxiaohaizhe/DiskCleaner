@@ -907,7 +907,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         AddControl(hwnd, L"STATIC", L"DiskCleaner  ·  磁盘空间回收与垃圾清理", WS_CHILD | SS_LEFT,
                    20, 14, 500, 26, 0);
         wchar_t perm[128];
-        swprintf(perm, 128, L"权限：%s", g_elevated ? L"管理员" : L"普通（系统级清理按需提权）");
+        swprintf(perm, 128, L"权限：%ls", g_elevated ? L"管理员" : L"普通（系统级清理按需提权）");
         AddControl(hwnd, L"STATIC", perm, WS_CHILD | SS_LEFT, 540, 18, 340, 20, 0);
 
         ULONGLONG freeC = 0, totalC = 0;
@@ -941,7 +941,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                 20, 136, 940, 340, hwnd,
                                 reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_LIST)), g_hInst, nullptr);
         if (lv) SendMessageW(lv, WM_SETFONT, reinterpret_cast<WPARAM>(g_hFont), TRUE);
-        InitListView();
+        // InitListView 需在 wWinMain 中 g_hWnd 赋值后调用
 
         AddControl(hwnd, L"STATIC", L"", WS_CHILD | SS_LEFT, 20, 484, 940, 22, IDC_SUMMARY);
         AddControl(hwnd, L"EDIT", L"", WS_CHILD | ES_MULTILINE | ES_READONLY | WS_VSCROLL | WS_BORDER,
@@ -1086,6 +1086,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     GetPrivateProfileStringW(L"Settings", L"AnalyzeDir", dir, buf, 512, ConfigPath().c_str());
     SetWindowTextW(GetDlgItem(g_hWnd, IDC_PATH), buf);
 
+    InitListView();   // 此处 g_hWnd 已赋值，初始化列与复选框样式
     ShowWindow(g_hWnd, SW_SHOW);
     AppendLog(g_elevated ? L"DiskCleaner 启动（管理员权限）" : L"DiskCleaner 启动（普通权限）");
     StartScan();

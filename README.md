@@ -13,6 +13,8 @@
 | 单实例保护 | 命名互斥体 `Local\DiskCleaner_SingleInstance` |
 | 安全模型 | **先扫描预览 → 逐项勾选 → 二次确认 → 清理**；不自动删除个人文档 |
 
+![DiskCleaner 主界面](screenshot.png)
+
 ## 2. 功能与界面
 
 单窗口 GUI（990×680），工具栏按钮：
